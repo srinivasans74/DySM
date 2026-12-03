@@ -107,6 +107,8 @@ void assign_overlap(parameters* p)
     const int TOTAL_TPCS = sm_to_tpc(TOTAL_SMS);
 
     if (N <= 0 || TOTAL_SMS <= 0 || TOTAL_TPCS <= 0) return;
+    static parameters* initialized = nullptr;
+    const bool initial = (initialized != p);
 
     const uint64_t all_bits =
         (TOTAL_TPCS >= 64) ? ~0ULL : ((1ULL << TOTAL_TPCS) - 1ULL);
@@ -205,11 +207,13 @@ void assign_overlap(parameters* p)
     // ----------------------------
     // 2) Sort by (priority, size)
     // ----------------------------
-    std::sort(reqs.begin(), reqs.end(),
-              [&](const Req& a, const Req& b) {
-                  if (a.priority != b.priority) return a.priority > b.priority;
-                  return a.tpc_req > b.tpc_req;
-              });
+    if (initial) {
+        std::sort(reqs.begin(), reqs.end(),
+                  [&](const Req& a, const Req& b) {
+                      if (a.priority != b.priority) return a.priority > b.priority;
+                      return a.tpc_req > b.tpc_req;
+                  });
+    }
 
     // enabled mask for each task
     std::vector<uint64_t> enabled_masks(N, 0ULL);
@@ -237,72 +241,129 @@ void assign_overlap(parameters* p)
         return tpc_share[tpc_idx] < MAX_OVERLAP_PER_TPC;
     };
 
-    // ----------------------------
-    // 3) PASS A: isolate using FREE TPCs only
-    // ----------------------------
-    for (const auto& r : reqs) {
-        int i    = r.idx;
-        int need = r.tpc_req;
+    if (initial) {
+        // ----------------------------
+        // 3) PASS A: isolate using FREE TPCs only
+        // ----------------------------
+        for (const auto& r : reqs) {
+            int i    = r.idx;
+            int need = r.tpc_req;
 
-        uint64_t free_mask = compute_free_mask();
+            uint64_t free_mask = compute_free_mask();
 
-        // try a contiguous run first
-        int start = find_free_run(free_mask, need);
-        uint64_t enabled = 0ULL;
+            // try a contiguous run first
+            int start = find_free_run(free_mask, need);
+            uint64_t enabled = 0ULL;
 
-        if (start >= 0) {
-            enabled = build_ring_mask(start, need) & free_mask;
-        } else {
-            enabled = pick_any_free(free_mask, need);
+            if (start >= 0) {
+                enabled = build_ring_mask(start, need) & free_mask;
+            } else {
+                enabled = pick_any_free(free_mask, need);
+            }
+
+            // commit
+            for (int t = 0; t < TOTAL_TPCS; ++t) {
+                if ((enabled >> t) & 1ULL) add_tpc(i, t);
+            }
         }
 
-        // commit
-        for (int t = 0; t < TOTAL_TPCS; ++t) {
-            if ((enabled >> t) & 1ULL) add_tpc(i, t);
+        // ----------------------------
+        // 4) PASS B: overlap/borrow for tasks still short
+        //    Borrow from "less critical" tasks implicitly by using already-used TPCs
+        // ----------------------------
+        for (const auto& r : reqs) {
+            int i      = r.idx;
+            int need   = r.tpc_req;
+            int got    = popcount64(enabled_masks[i]);
+            int shortf = need - got;
+            if (shortf <= 0) continue;
+
+            int borrowed = 0;
+
+            // Build a candidate ordering of TPCs:
+            // Prefer TPCs that are currently shared by tasks with low priority.
+            // We approximate this by preferring lower-share first OR based on existing enabled distribution.
+            // Simple heuristic: try near a "base" position for stability.
+            int base = (i * TOTAL_TPCS) / std::max(1, N);
+
+            for (int k = 0; k < 2 * TOTAL_TPCS && shortf > 0 && borrowed < MAX_BORROW_PER_TASK; ++k) {
+                int t = (base + k) % TOTAL_TPCS;
+
+                // skip if already enabled for this task
+                if ((enabled_masks[i] >> t) & 1ULL) continue;
+
+                // enforce overlap limit
+                if (!can_use_tpc(t)) continue;
+
+                // Add overlap TPC
+                add_tpc(i, t);
+                --shortf;
+                ++borrowed;
+            }
+
+            // If still short, do a fallback scan
+            for (int t = 0; t < TOTAL_TPCS && shortf > 0 && borrowed < MAX_BORROW_PER_TASK; ++t) {
+                if ((enabled_masks[i] >> t) & 1ULL) continue;
+                if (!can_use_tpc(t)) continue;
+                add_tpc(i, t);
+                --shortf;
+                ++borrowed;
+            }
         }
-    }
+    } else {
+        // ----------------------------
+        // 3) Keep old positions and release excess TPCs for ALL tasks.
+        // ----------------------------
+        for (const auto& r : reqs) {
+            const int i = r.idx;
+            enabled_masks[i] = (~p->masks[i]) & all_bits;
 
-    // ----------------------------
-    // 4) PASS B: overlap/borrow for tasks still short
-    //    Borrow from "less critical" tasks implicitly by using already-used TPCs
-    // ----------------------------
-    for (const auto& r : reqs) {
-        int i      = r.idx;
-        int need   = r.tpc_req;
-        int got    = popcount64(enabled_masks[i]);
-        int shortf = need - got;
-        if (shortf <= 0) continue;
+            int got = popcount64(enabled_masks[i]);
 
-        int borrowed = 0;
+            // Shrink from the highest TPC index; retain all other positions.
+            for (int t = TOTAL_TPCS - 1;
+                 t >= 0 && got > r.tpc_req;
+                 --t) {
+                const uint64_t bit = uint64_t(1) << t;
+                if (enabled_masks[i] & bit) {
+                    enabled_masks[i] &= ~bit;
+                    --got;
+                }
+            }
 
-        // Build a candidate ordering of TPCs:
-        // Prefer TPCs that are currently shared by tasks with low priority.
-        // We approximate this by preferring lower-share first OR based on existing enabled distribution.
-        // Simple heuristic: try near a "base" position for stability.
-        int base = (i * TOTAL_TPCS) / std::max(1, N);
-
-        for (int k = 0; k < 2 * TOTAL_TPCS && shortf > 0 && borrowed < MAX_BORROW_PER_TASK; ++k) {
-            int t = (base + k) % TOTAL_TPCS;
-
-            // skip if already enabled for this task
-            if ((enabled_masks[i] >> t) & 1ULL) continue;
-
-            // enforce overlap limit
-            if (!can_use_tpc(t)) continue;
-
-            // Add overlap TPC
-            add_tpc(i, t);
-            --shortf;
-            ++borrowed;
+            // Count sharing after all retained positions are identified.
+            for (int t = 0; t < TOTAL_TPCS; ++t) {
+                if ((enabled_masks[i] >> t) & 1ULL)
+                    ++tpc_share[t];
+            }
         }
 
-        // If still short, do a fallback scan
-        for (int t = 0; t < TOTAL_TPCS && shortf > 0 && borrowed < MAX_BORROW_PER_TASK; ++t) {
-            if ((enabled_masks[i] >> t) & 1ULL) continue;
-            if (!can_use_tpc(t)) continue;
-            add_tpc(i, t);
-            --shortf;
-            ++borrowed;
+        // ----------------------------
+        // 4) Grow into free TPCs, then least-shared TPCs.
+        //    Existing positions are retained.
+        // ----------------------------
+        for (const auto& r : reqs) {
+            const int i = r.idx;
+            int shortf = r.tpc_req - popcount64(enabled_masks[i]);
+
+            while (shortf > 0) {
+                int best = -1;
+
+                for (int t = 0; t < TOTAL_TPCS; ++t) {
+                    if ((enabled_masks[i] >> t) & 1ULL) continue;
+                    if (!can_use_tpc(t)) continue;
+
+                    // Free TPCs have sharing count zero and are chosen first.
+                    // Equal counts are resolved by the lowest TPC index.
+                    if (best < 0 || tpc_share[t] < tpc_share[best])
+                        best = t;
+                }
+
+                if (best < 0) break;
+
+                add_tpc(i, best);
+                --shortf;
+            }
         }
     }
 
@@ -317,6 +378,7 @@ void assign_overlap(parameters* p)
         int tpcs_enabled = popcount64(enabled);
         p->sms[i] = tpcs_enabled * SMS_PER_TPC;
     }
+    initialized = p;
 }
 
 
