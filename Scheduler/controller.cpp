@@ -623,11 +623,13 @@ void smscaling(parameters* p)
 
     int control_period = 0;
     const int N = p->getTasks();
+    std::vector<double> command_sms(p->sms, p->sms + N);
 
     constexpr float DEADBAND = 0.03f;
 
     while (outerlooprunning)
     {
+        stop_actuation_thread();
         auto now = steady_clock::now();
         auto elapsed_time =
             duration_cast<seconds>(now - p->start_time).count();
@@ -709,7 +711,9 @@ void smscaling(parameters* p)
             }
 
             raw_delta[i] = -control;
-            projected_delta[i] = raw_delta[i];
+            // The actuator applies its delta to the last physical SM count.
+            projected_delta[i] = static_cast<float>(
+                command_sms[i] + raw_delta[i] - p->sms[i]);
         }
 
         // ====================================================
@@ -737,7 +741,7 @@ void smscaling(parameters* p)
         {
             total_current_sms += static_cast<float>(p->sms[i]);
             total_raw_requested_sms +=
-                static_cast<float>(p->sms[i]) + raw_delta[i];
+                command_sms[i] + raw_delta[i];
 
             total_projected_before_budget +=
                 static_cast<float>(p->sms[i]) + projected_delta[i];
@@ -797,6 +801,7 @@ void smscaling(parameters* p)
         for (int i = 0; i < N; ++i)
         {
             p->outerdelta[i] = projected_delta[i];
+            command_sms[i] = p->sms[i] + p->outerdelta[i];
         }
 
         float total_final_requested_sms = 0.0f;
